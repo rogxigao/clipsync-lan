@@ -35,7 +35,7 @@ from typing import Any, Callable, Optional
 
 APP_NAME = "ClipSync LAN"
 APP_ID = "clipsync-lan"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 TCP_PORT = 47831
 UDP_PORT = 47832
 MAX_FRAME_BYTES = 160 * 1024 * 1024
@@ -1026,15 +1026,21 @@ class ClipSyncApp:
         self.last_sequence = seq
         if self.config.paused:
             return
-        # 给复制方一点时间把所有格式写完。
-        self.root.after(60, self._read_and_send)
+        # 给复制方一点时间把所有格式写完。Electron 等应用用延迟渲染，
+        # 剪贴板可能被占用更久，读不到时重试几次。
+        seq = self.last_sequence
+        self.root.after(60, lambda: self._read_and_send(seq, 0))
 
-    def _read_and_send(self) -> None:
+    def _read_and_send(self, seq: int, attempt: int) -> None:
+        if self.clipboard.sequence_number() != seq:
+            return  # 已经有更新的复制，交给下一次检测
         try:
             payload = self.clipboard.read(self.config.sync_files, self.config.sync_images)
         except Exception:
-            return
+            payload = None
         if payload is None:
+            if attempt < 4:
+                self.root.after(250, lambda: self._read_and_send(seq, attempt + 1))
             return
         if payload.digest == self.last_digest:
             return  # 自己刚写入的远程内容，避免回声循环
