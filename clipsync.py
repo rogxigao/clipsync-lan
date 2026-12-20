@@ -35,13 +35,14 @@ from typing import Any, Callable, Optional
 
 APP_NAME = "ClipSync LAN"
 APP_ID = "clipsync-lan"
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 TCP_PORT = 47831
 UDP_PORT = 47832
 MAX_FRAME_BYTES = 160 * 1024 * 1024
 MAX_CLIPBOARD_BYTES = 128 * 1024 * 1024
-MAX_FILE_TOTAL_BYTES = 100 * 1024 * 1024
-MAX_FILE_COUNT = 2000
+MAX_FILE_TOTAL_BYTES = 0  # 0 = 不限（流式传输）
+FILE_CHUNK_BYTES = 8 * 1024 * 1024
+MAX_FILE_COUNT = 100000
 DISCOVERY_INTERVAL = 2.0
 HEARTBEAT_INTERVAL = 10.0
 SOCKET_TIMEOUT = 35.0
@@ -209,6 +210,12 @@ class ClipboardEntry:
     kind: str              # text/html/rtf/png/dib/file/dir
     name: str = ""         # file/dir 的相对路径
     data: bytes = b""
+    path: Optional[Path] = None   # file 的本地路径（流式发送/已接收文件）
+    size: int = 0                 # file 大小（data 为空时用）
+
+    @property
+    def byte_len(self) -> int:
+        return len(self.data) if self.data else self.size
 
 
 @dataclass
@@ -219,7 +226,7 @@ class ClipboardPayload:
 
     @property
     def total_bytes(self) -> int:
-        return sum(len(e.data) for e in self.entries)
+        return sum(e.byte_len for e in self.entries)
 
     @property
     def digest(self) -> str:
@@ -229,8 +236,14 @@ class ClipboardPayload:
             h.update(b"\0")
             h.update(e.name.encode("utf-8"))
             h.update(b"\0")
-            h.update(struct.pack(">Q", len(e.data)))
-            h.update(e.data)
+            h.update(struct.pack(">Q", e.byte_len))
+            if e.data:
+                h.update(e.data)
+            elif e.path is not None:
+                try:
+                    h.update(struct.pack(">Q", e.path.stat().st_mtime_ns))
+                except OSError:
+                    pass
         return h.hexdigest()
 
     def describe(self) -> str:
@@ -480,6 +493,11 @@ class WindowsClipboard:
             top_level: dict[str, Path] = {}
             for entry in file_entries:
                 rel = safe_relative_path(entry.name)
+                if entry.path is not None and entry.path.exists():
+                    # 流式接收的文件已落在 incoming 目录，直接引用
+                    top_level[rel.parts[0]] = entry.path if len(rel.parts) == 1 else entry.path.parents[len(rel.parts) - 2]
+                    received_dir = top_level[rel.parts[0]].parent
+                    continue
                 target = received_dir / rel
                 top_level[rel.parts[0]] = received_dir / rel.parts[0]
                 if entry.kind == "dir":
@@ -542,7 +560,6 @@ def build_hdrop(paths: list[Path]) -> bytes:
 
 def payload_from_paths(paths: list[Path]) -> Optional[ClipboardPayload]:
     entries: list[ClipboardEntry] = []
-    total = 0
     count = 0
     for path in paths:
         if path.is_dir():
@@ -555,20 +572,14 @@ def payload_from_paths(paths: list[Path]) -> Optional[ClipboardPayload]:
                 count += 1
                 if count > MAX_FILE_COUNT:
                     return None
-                data = child.read_bytes()
-                total += len(data)
-                if total > MAX_FILE_TOTAL_BYTES:
-                    return None
-                entries.append(ClipboardEntry("file", name=rel, data=data))
+                entries.append(ClipboardEntry(
+                    "file", name=rel, path=child, size=child.stat().st_size))
         elif path.is_file():
             count += 1
             if count > MAX_FILE_COUNT:
                 return None
-            data = path.read_bytes()
-            total += len(data)
-            if total > MAX_FILE_TOTAL_BYTES:
-                return None
-            entries.append(ClipboardEntry("file", name=path.name, data=data))
+            entries.append(ClipboardEntry(
+                "file", name=path.name, path=path, size=path.stat().st_size))
     if not entries:
         return None
     return ClipboardPayload(entries)
@@ -792,6 +803,8 @@ class PeerLink:
                 kind = header.get("type")
                 if kind == "clipboard":
                     self.on_clipboard(ClipboardPayload.from_wire(header, payload))
+                elif kind == "clipboard_files":
+                    self._recv_files(sock, header)
                 elif kind == "ping":
                     self._send({"type": "pong"})
         except Exception:
@@ -824,16 +837,110 @@ class PeerLink:
         with self._send_lock:
             send_frame(conn, self.box, header, payload)
 
-    def send_clipboard(self, payload: ClipboardPayload) -> bool:
+    def send_clipboard(self, payload: ClipboardPayload,
+                       on_progress=None) -> bool:
         if not self.connected:
             return False
-        header, body = payload.to_wire()
         try:
-            self._send(header, body)
+            if any(e.kind in ("file", "dir") for e in payload.entries):
+                self._send_files(payload, on_progress)
+            else:
+                header, body = payload.to_wire()
+                self._send(header, body)
             return True
         except Exception:
             self._close_conn()
             return False
+
+    def _send_files(self, payload: ClipboardPayload, on_progress=None) -> None:
+        meta = [{"kind": e.kind, "name": e.name, "size": e.byte_len}
+                for e in payload.entries]
+        total = payload.total_bytes
+        sent = 0
+        with self._conn_lock:
+            conn = self._conn
+        if conn is None:
+            raise ConnectionError("尚未连接")
+        with self._send_lock:
+            send_frame(conn, self.box, {
+                "type": "clipboard_files", "origin": payload.origin,
+                "created_at": payload.created_at, "digest": payload.digest,
+                "entries": meta, "total": total})
+            for idx, entry in enumerate(payload.entries):
+                if entry.kind != "file":
+                    continue
+                if entry.path is not None:
+                    fh = open(entry.path, "rb")
+                    chunks = iter(lambda: fh.read(FILE_CHUNK_BYTES), b"")
+                else:
+                    fh = None
+                    chunks = iter([entry.data])
+                try:
+                    for chunk in chunks:
+                        if not chunk:
+                            continue
+                        send_frame(conn, self.box,
+                                   {"type": "file_chunk", "index": idx}, chunk)
+                        sent += len(chunk)
+                        if on_progress and total:
+                            on_progress(sent, total)
+                finally:
+                    if fh:
+                        fh.close()
+            send_frame(conn, self.box, {"type": "file_end"})
+
+    def _recv_files(self, sock: socket.socket, header: dict) -> None:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        base = localappdata_dir() / "incoming" / f"{stamp}-{uuid.uuid4().hex[:6]}"
+        base.mkdir(parents=True, exist_ok=True)
+        entries: list[ClipboardEntry] = []
+        handles: dict[int, Any] = {}
+        total = int(header.get("total", 0))
+        received = 0
+        for item in header.get("entries", []):
+            rel = safe_relative_path(str(item.get("name", "")))
+            target = base / rel
+            if item.get("kind") == "dir":
+                target.mkdir(parents=True, exist_ok=True)
+                entries.append(ClipboardEntry("dir", name=str(item["name"]), path=target))
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                entries.append(ClipboardEntry(
+                    "file", name=str(item["name"]), path=target,
+                    size=int(item.get("size", 0))))
+        try:
+            while True:
+                h, body = recv_frame(sock, self.box)
+                kind = h.get("type")
+                if kind == "file_end":
+                    break
+                if kind == "ping":
+                    self._send({"type": "pong"})
+                    continue
+                if kind != "file_chunk":
+                    continue
+                idx = int(h["index"])
+                if idx not in handles:
+                    handles[idx] = open(entries[idx].path, "wb")
+                handles[idx].write(body)
+                received += len(body)
+                if total:
+                    self.on_status(
+                        f"正在接收文件… {received / total * 100:.0f}%"
+                        f"（{received / 1024 / 1024:.0f}/{total / 1024 / 1024:.0f} MB）")
+        finally:
+            for fh in handles.values():
+                fh.close()
+        # 补齐空文件
+        for e in entries:
+            if e.kind == "file" and e.path is not None and not e.path.exists():
+                e.path.parent.mkdir(parents=True, exist_ok=True)
+                e.path.touch()
+        payload = ClipboardPayload(
+            entries=entries,
+            created_at=float(header.get("created_at", time.time())),
+            origin=str(header.get("origin", "")))
+        self.on_clipboard(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -944,7 +1051,7 @@ class ClipSyncApp:
         self.images_var = tk.BooleanVar(value=self.config.sync_images)
         self.paused_var = tk.BooleanVar(value=self.config.paused)
         self.autostart_var = tk.BooleanVar(value=autostart_enabled())
-        ttk.Checkbutton(frame, text="同步文件和文件夹（上限 100 MB）", variable=self.files_var).pack(anchor="w")
+        ttk.Checkbutton(frame, text="同步文件和文件夹（流式传输，不限大小）", variable=self.files_var).pack(anchor="w")
         ttk.Checkbutton(frame, text="同步图片", variable=self.images_var).pack(anchor="w")
         ttk.Checkbutton(frame, text="暂停同步", variable=self.paused_var).pack(anchor="w")
         ttk.Checkbutton(frame, text="开机自启（最小化）", variable=self.autostart_var).pack(anchor="w")
@@ -1031,6 +1138,13 @@ class ClipSyncApp:
                         self.pending = None
                 elif kind == "clipboard":
                     self._apply_remote(data)
+                elif kind == "sent_result":
+                    ok, sent_payload = data
+                    if ok:
+                        self.last_var.set(f"已发送：{sent_payload.describe()}")
+                    else:
+                        self.pending = sent_payload
+                        self.last_var.set(f"发送失败，待补发：{sent_payload.describe()}")
         except queue.Empty:
             pass
 
@@ -1074,11 +1188,20 @@ class ClipSyncApp:
         self.last_digest = payload.digest
         self.last_local_change = payload.created_at
         payload.origin = self.config.device_id
-        if self.link and self.link.send_clipboard(payload):
-            self.last_var.set(f"已发送：{payload.describe()}")
-        else:
+        if not (self.link and self.link.connected):
             self.pending = payload
             self.last_var.set(f"对方未连接，待补发：{payload.describe()}")
+            return
+        self.last_var.set(f"正在发送：{payload.describe()}")
+        def _job():
+            def prog(sent, total):
+                self.events.put(("status",
+                    f"正在发送文件… {sent / total * 100:.0f}%"
+                    f"（{sent / 1024 / 1024:.0f}/{total / 1024 / 1024:.0f} MB）"))
+            ok = self.link.send_clipboard(payload, on_progress=prog)
+            self.events.put(("status", "已连接"))
+            self.events.put(("sent_result", (ok, payload)))
+        threading.Thread(target=_job, daemon=True).start()
 
     def _apply_remote(self, payload: ClipboardPayload) -> None:
         if self.config.paused:
