@@ -35,7 +35,7 @@ from typing import Any, Callable, Optional
 
 APP_NAME = "ClipSync LAN"
 APP_ID = "clipsync-lan"
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 TCP_PORT = 47831
 UDP_PORT = 47832
 MAX_FRAME_BYTES = 160 * 1024 * 1024
@@ -332,6 +332,10 @@ class WindowsClipboard:
         self.user32.GetClipboardSequenceNumber.restype = ctypes.c_uint
         self.user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
         self.user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+        self.user32.EnumClipboardFormats.argtypes = [ctypes.c_uint]
+        self.user32.EnumClipboardFormats.restype = ctypes.c_uint
+        self.user32.GetClipboardFormatNameW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_int]
+        self.user32.GetClipboardFormatNameW.restype = ctypes.c_int
         self.user32.GetClipboardData.argtypes = [ctypes.c_uint]
         self.user32.GetClipboardData.restype = ctypes.c_void_p
         self.user32.SetClipboardData.restype = ctypes.c_void_p
@@ -379,15 +383,29 @@ class WindowsClipboard:
             self.kernel32.GlobalUnlock(handle)
 
     def _is_excluded(self) -> bool:
-        """密码管理器等会打这个标记，明确要求不要监控/同步。"""
-        if self.user32.IsClipboardFormatAvailable(self.fmt_exclude):
-            return True
-        raw = self._read_format(self.fmt_can_history)
-        if raw and len(raw) >= 4:
-            (value,) = struct.unpack("<I", raw[:4])
-            if value == 0:
-                return True
-        return False
+        """只尊重明确的 Exclude 标记（密码管理器）。CanIncludeInClipboardHistory=0
+        只是不进 Windows 历史记录，Electron 应用复制时常带，不能据此拦截同步。"""
+        return bool(self.user32.IsClipboardFormatAvailable(self.fmt_exclude))
+
+    def debug_formats(self) -> list:
+        """枚举当前剪贴板格式名，写调试日志用。"""
+        names = []
+        if not self._open():
+            return ["<open failed>"]
+        try:
+            fmt = 0
+            buf = ctypes.create_unicode_buffer(256)
+            while True:
+                fmt = self.user32.EnumClipboardFormats(fmt)
+                if not fmt:
+                    break
+                if self.user32.GetClipboardFormatNameW(fmt, buf, 256):
+                    names.append(buf.value)
+                else:
+                    names.append(f"CF_{fmt}")
+        finally:
+            self.user32.CloseClipboard()
+        return names
 
     def read(self, sync_files: bool, sync_images: bool) -> Optional[ClipboardPayload]:
         if not self._open():
@@ -1041,6 +1059,15 @@ class ClipSyncApp:
         if payload is None:
             if attempt < 4:
                 self.root.after(250, lambda: self._read_and_send(seq, attempt + 1))
+            else:
+                try:
+                    log_dir = Path(os.environ.get("APPDATA", ".")) / APP_NAME
+                    log_dir.mkdir(parents=True, exist_ok=True)
+                    with open(log_dir / "debug.log", "a", encoding="utf-8") as fh:
+                        fh.write(f"{time.strftime('%H:%M:%S')} read failed formats={self.clipboard.debug_formats()}\n")
+                except Exception:
+                    pass
+                self.last_var.set("复制未同步（已记 debug.log）")
             return
         if payload.digest == self.last_digest:
             return  # 自己刚写入的远程内容，避免回声循环
