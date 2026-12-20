@@ -35,7 +35,7 @@ from typing import Any, Callable, Optional
 
 APP_NAME = "ClipSync LAN"
 APP_ID = "clipsync-lan"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 TCP_PORT = 47831
 UDP_PORT = 47832
 MAX_FRAME_BYTES = 160 * 1024 * 1024
@@ -996,8 +996,8 @@ class ClipSyncApp:
         self.config = Config.load()
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} {VERSION}")
-        self.root.geometry("460x430")
-        self.root.minsize(420, 400)
+        self.root.geometry("480x560")
+        self.root.minsize(440, 520)
         self.clipboard = WindowsClipboard(hwnd=self.root.winfo_id())
         self.events: queue.Queue = queue.Queue()
         self.last_sequence = self.clipboard.sequence_number()
@@ -1017,7 +1017,8 @@ class ClipSyncApp:
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         if minimized:
-            self.root.iconify()
+            self.root.withdraw()
+            self._setup_tray()
 
         self._start_link()
         self.root.after(200, self._poll)
@@ -1025,17 +1026,56 @@ class ClipSyncApp:
     # -- UI ---------------------------------------------------------------
     def _build_ui(self) -> None:
         tk, ttk = self.tk, self.ttk
-        frame = ttk.Frame(self.root, padding=14)
+        BG, CARD, FG, MUTED, ACCENT = "#17191d", "#22262e", "#f2f3f5", "#9aa3af", "#ff7a1a"
+        self.root.configure(bg=BG)
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("TFrame", background=BG)
+        style.configure("Card.TFrame", background=CARD)
+        style.configure("TLabel", background=BG, foreground=FG,
+                        font=("Microsoft YaHei UI", 10))
+        style.configure("Card.TLabel", background=CARD, foreground=FG,
+                        font=("Microsoft YaHei UI", 10))
+        style.configure("Muted.TLabel", background=BG, foreground=MUTED,
+                        font=("Microsoft YaHei UI", 9))
+        style.configure("Title.TLabel", background=BG, foreground=FG,
+                        font=("Microsoft YaHei UI", 16, "bold"))
+        style.configure("Status.TLabel", background=CARD, foreground=ACCENT,
+                        font=("Microsoft YaHei UI", 11, "bold"))
+        style.configure("TCheckbutton", background=CARD, foreground=FG,
+                        font=("Microsoft YaHei UI", 10), focuscolor=CARD)
+        style.map("TCheckbutton", background=[("active", CARD)])
+        style.configure("TEntry", fieldbackground="#2c313a", foreground=FG,
+                        insertcolor=FG, bordercolor="#3a404c", padding=6)
+        style.configure("TButton", background="#2c313a", foreground=FG,
+                        bordercolor="#3a404c", padding=(10, 6),
+                        font=("Microsoft YaHei UI", 10))
+        style.map("TButton", background=[("active", "#363d49")])
+        style.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                        bordercolor=ACCENT, padding=(14, 7),
+                        font=("Microsoft YaHei UI", 10, "bold"))
+        style.map("Accent.TButton", background=[("active", "#ff8c3d")])
+
+        frame = ttk.Frame(self.root, padding=18)
         frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="ClipSyncLAN", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(frame, text="局域网剪贴板同步 · 文本 / 图片 / 文件不限大小",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 12))
 
+        card = ttk.Frame(frame, style="Card.TFrame", padding=14)
+        card.pack(fill="x")
         self.status_var = tk.StringVar(value="启动中…")
-        ttk.Label(frame, textvariable=self.status_var, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        ttk.Label(card, textvariable=self.status_var, style="Status.TLabel").pack(anchor="w")
         self.last_var = tk.StringVar(value="还没有同步记录")
-        ttk.Label(frame, textvariable=self.last_var, foreground="#666").pack(anchor="w", pady=(2, 12))
+        ttk.Label(card, textvariable=self.last_var, style="Card.TLabel",
+                  foreground=MUTED).pack(anchor="w", pady=(3, 0))
 
-        ttk.Label(frame, text="配对密钥（两台电脑必须填一样）").pack(anchor="w")
+        ttk.Label(frame, text="配对密钥（两台电脑填一样）").pack(anchor="w", pady=(14, 4))
         key_row = ttk.Frame(frame)
-        key_row.pack(fill="x", pady=(2, 10))
+        key_row.pack(fill="x")
         self.key_var = tk.StringVar(value=self.config.pairing_key)
         ttk.Entry(key_row, textvariable=self.key_var).pack(side="left", fill="x", expand=True)
         ttk.Button(key_row, text="复制", width=6,
@@ -1043,33 +1083,33 @@ class ClipSyncApp:
         ttk.Button(key_row, text="重新生成", width=9,
                    command=lambda: self.key_var.set(generate_pairing_key())).pack(side="left", padx=(6, 0))
 
-        ttk.Label(frame, text="对方 IP（留空自动发现；广播被拦时再填）").pack(anchor="w")
+        ttk.Label(frame, text="对方 IP（留空自动发现）").pack(anchor="w", pady=(12, 4))
         self.ip_var = tk.StringVar(value=self.config.manual_peer_ip)
-        ttk.Entry(frame, textvariable=self.ip_var).pack(fill="x", pady=(2, 10))
+        ttk.Entry(frame, textvariable=self.ip_var).pack(fill="x")
 
+        opt = ttk.Frame(frame, style="Card.TFrame", padding=12)
+        opt.pack(fill="x", pady=(14, 0))
         self.files_var = tk.BooleanVar(value=self.config.sync_files)
         self.images_var = tk.BooleanVar(value=self.config.sync_images)
         self.paused_var = tk.BooleanVar(value=self.config.paused)
         self.autostart_var = tk.BooleanVar(value=autostart_enabled())
-        ttk.Checkbutton(frame, text="同步文件和文件夹（流式传输，不限大小）", variable=self.files_var).pack(anchor="w")
-        ttk.Checkbutton(frame, text="同步图片", variable=self.images_var).pack(anchor="w")
-        ttk.Checkbutton(frame, text="暂停同步", variable=self.paused_var).pack(anchor="w")
-        ttk.Checkbutton(frame, text="开机自启（最小化）", variable=self.autostart_var).pack(anchor="w")
+        for text, var in (("同步文件和文件夹（流式传输，不限大小）", self.files_var),
+                          ("同步图片", self.images_var),
+                          ("暂停同步", self.paused_var),
+                          ("开机自启（收起到托盘）", self.autostart_var)):
+            ttk.Checkbutton(opt, text=text, variable=var).pack(anchor="w", pady=1)
 
         button_row = ttk.Frame(frame)
-        button_row.pack(fill="x", pady=(14, 0))
-        ttk.Button(button_row, text="保存并重新连接", command=self._save_settings).pack(side="left")
-        ttk.Button(button_row, text="打开接收文件夹", command=self._open_incoming).pack(side="left", padx=(8, 0))
+        button_row.pack(fill="x", pady=(16, 0))
+        ttk.Button(button_row, text="保存并重新连接", style="Accent.TButton",
+                   command=self._save_settings).pack(side="left")
+        ttk.Button(button_row, text="接收文件夹",
+                   command=self._open_incoming).pack(side="left", padx=(8, 0))
         ttk.Button(button_row, text="退出", command=self._quit).pack(side="right")
-        ttk.Button(button_row, text="最小化", command=self.root.iconify).pack(side="right", padx=(0, 8))
-
-        ttk.Label(
-            frame,
-            text="画面继续用 Sunshine + Moonlight；本工具只管剪贴板。\n"
-                 "两台电脑填同一个配对密钥，首次运行在 Windows 防火墙弹窗里允许“专用网络”。",
-            foreground="#666",
-            justify="left",
-        ).pack(anchor="w", pady=(14, 0))
+        ttk.Button(button_row, text="收起到托盘",
+                   command=self._on_close).pack(side="right", padx=(0, 8))
+        ttk.Label(frame, text="点窗口右上角 × 也是收起到系统托盘，不占任务栏；托盘图标双击恢复，右键退出。",
+                  style="Muted.TLabel").pack(anchor="w", pady=(12, 0))
 
     def _copy_text(self, text: str) -> None:
         self.root.clipboard_clear()
@@ -1103,10 +1143,44 @@ class ClipSyncApp:
         self._start_link()
 
     def _on_close(self) -> None:
-        # 关窗口 = 最小化，避免误关后同步悄悄失效；点“退出”才真正结束。
-        self.root.iconify()
+        # 点 × 收起到系统托盘，不占任务栏；托盘右键“退出”才真正结束。
+        self.root.withdraw()
+        self._setup_tray()
+
+    def _show_window(self) -> None:
+        self.root.after(0, lambda: (self.root.deiconify(), self.root.lift(),
+                                    self.root.focus_force()))
+
+    def _setup_tray(self) -> None:
+        if getattr(self, "_tray", None) is not None:
+            return
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except Exception:
+            self.root.iconify()  # 无托盘库时退回最小化
+            return
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([4, 4, 60, 60], radius=14, fill=(255, 122, 26, 255))
+        d.rounded_rectangle([20, 14, 44, 52], radius=4, fill=(255, 255, 255, 255))
+        d.rectangle([26, 10, 38, 20], fill=(23, 25, 29, 255))
+        for y in (28, 36, 44):
+            d.line([26, y, 38, y], fill=(255, 122, 26, 255), width=3)
+        menu = pystray.Menu(
+            pystray.MenuItem("打开窗口", lambda: self._show_window(), default=True),
+            pystray.MenuItem("退出", lambda: self.root.after(0, self._quit)),
+        )
+        self._tray = pystray.Icon(APP_NAME, img, f"{APP_NAME} 剪贴板同步", menu)
+        threading.Thread(target=self._tray.run, daemon=True).start()
 
     def _quit(self) -> None:
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
         if self.link is not None:
             self.link.stop()
         self.root.destroy()
